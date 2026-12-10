@@ -39,6 +39,7 @@ class TestInvalidLoss(unittest.TestCase):
                 modules=lambda: iter(()),
             )
         ]
+        trainer.aux_loss_group_counts = {}
         trainer.max_num_documents = None
         trainer.preprocess_inputs_kwargs = {}
         trainer.config = MagicMock()

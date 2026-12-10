@@ -545,6 +545,8 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             ),
             num_completed_steps=4,
             ntokens_seen=12,
+            model_parts=[],
+            aux_loss_group_counts={},
             has_quantization=False,
             device=torch.device("cpu"),
             device_memory_monitor=device_memory_monitor,
