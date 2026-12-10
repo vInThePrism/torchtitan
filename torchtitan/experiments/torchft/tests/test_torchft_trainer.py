@@ -269,6 +269,8 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
         optim=Mock(lr_schedulers=Mock(schedulers=[Mock(get_last_lr=lambda: [0.1])])),
         num_completed_steps=1,
         ntokens_seen=4,
+        model_parts=[],
+        aux_loss_group_counts={},
         model_config=SimpleNamespace(mtp_layers=None),
         forward_backward=Mock(
             return_value=ForwardBackwardResult(torch.tensor(2.0), [], 400)
@@ -306,7 +308,6 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
     monkeypatch.setattr(
         ft.dist_utils, "dist_max_tensor", Mock(return_value=torch.tensor(2.0))
     )
-    monkeypatch.setattr(ft, "collect_aux_loss_metrics", Mock(return_value={}))
 
     microbatch = SimpleNamespace(
         labels=torch.arange(4),

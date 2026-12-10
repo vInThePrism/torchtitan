@@ -493,7 +493,11 @@ class Trainer(Configurable):
         extra_metrics = {
             "n_tokens_seen": global_ntokens_seen,
             **lr_metrics,
-            **collect_aux_loss_metrics(parallelism_context),
+            **collect_aux_loss_metrics(
+                parallelism_context,
+                model_parts=engine.model_parts,
+                group_counts=engine.aux_loss_group_counts,
+            ),
             **loss_metrics,
         }
         self.metrics_processor.log_async(

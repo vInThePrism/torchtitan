@@ -15,17 +15,19 @@ over data-parallel ranks and pipeline stages.
 The metric accumulates in the model forward.  ``inject()`` wraps the
 accumulation in a retained ``torch_remat`` region (``recompute=False``), so
 activation checkpointing skips it during recomputation instead of re-running
-the side effect, and call sites need no special handling.  The metric is
-rolled into ``group_acc`` registers per step by an optimizer pre-hook and
-reduced by ``collect_aux_loss_metrics``.
+the side effect, and call sites need no special handling.  An optimizer
+pre-hook moves each instance's value into its ``step_acc``, and
+``collect_aux_loss_metrics`` reduces those over the model parts it is given.
+All metric state lives on the modules of one model; nothing is shared across
+models in a process.
 """
 
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import ClassVar
 
 import spmd_types as spmd
 import torch
@@ -43,6 +45,7 @@ from torchtitan.tools.utils import device_type
 __all__ = [
     "AuxLoss",
     "collect_aux_loss_metrics",
+    "count_aux_loss_instances",
     "register_aux_loss_zero_hook",
 ]
 
@@ -76,8 +79,8 @@ class AuxLoss(Module):
     """Base class: subclasses call ``inject()`` each microbatch.  Each
     instance accumulates its scaled value in the ``instance_acc`` buffer;
     the optimizer pre-hook (like the aux-loss-free load balancing hook)
-    rolls these into the ``group_acc`` registers, which
-    ``collect_aux_loss_metrics`` reduces for logging.
+    moves it into ``step_acc``, which ``collect_aux_loss_metrics`` reduces
+    for logging.
 
     The owning model block passes the applicable routed-token denominator to
     ``inject`` on every forward.
@@ -85,21 +88,6 @@ class AuxLoss(Module):
     wraps it in a retained ``torch_remat`` region (``recompute=False``) so
     ``torch_remat``-based checkpointing never re-runs the accumulation.
     """
-
-    # Metric groups are populated during model build, before PP splitting, so
-    # every pipeline stage participates with its own (zero) accumulators and
-    # every rank holds the same count.  That count is also the divisor in
-    # ``collect_aux_loss_metrics``: the per-rank sums are summed over the
-    # reduce mesh and the pipeline stages, then divided by it, giving the mean
-    # over all layers of the model.
-    _group_counts: ClassVar[dict[tuple[str, str], int]] = defaultdict(int)
-
-    # Per metric group (``(reduce_mesh, metric_name)``): this rank's total
-    # value of the current step, rolled up from the per-instance
-    # ``instance_acc`` buffers by ``_zero_aux_losses`` at each optimizer step
-    # pre-hook and reduced by ``collect_aux_loss_metrics`` at log time.
-    # Cleared at the next pre-hook.
-    group_acc: ClassVar[dict[tuple[str, str], torch.Tensor]] = {}
 
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -126,13 +114,19 @@ class AuxLoss(Module):
         self.reduce_mesh = config.reduce_mesh
         # Per-instance accumulator: sum of this loss instance's scaled
         # per-microbatch values over the current training step.  Filled in
-        # the forward; its value is rolled into the ``group_acc``
-        # registers and it is zeroed by ``_zero_aux_losses`` at each
-        # optimizer step pre-hook.
+        # the forward; ``_zero_aux_losses`` moves it into ``step_acc`` and
+        # zeroes it at each optimizer step pre-hook.
         self.register_buffer(
             "instance_acc", torch.zeros((), dtype=torch.float32), persistent=False
         )
-        AuxLoss._group_counts[(self.reduce_mesh, self.metric_name)] += 1
+        # This instance's value for the last completed step, read by
+        # ``collect_aux_loss_metrics``; ``None`` until the first pre-hook.
+        self.step_acc: torch.Tensor | None = None
+
+    @property
+    def metric_group(self) -> tuple[str, str]:
+        """``(reduce_mesh, metric_name)``: instances that are reduced together."""
+        return (self.reduce_mesh, self.metric_name)
 
     def _reset_accumulators(self) -> None:
         self.instance_acc.zero_()
@@ -236,51 +230,72 @@ class AuxLoss(Module):
         return _AuxLossInjection.apply(carrier, injected)
 
 
+def count_aux_loss_instances(model: nn.Module) -> dict[tuple[str, str], int]:
+    """Count the ``AuxLoss`` instances of each metric group in ``model``.
+
+    Call it on the whole model, before pipeline splitting, so every rank gets
+    the same groups and counts: ``collect_aux_loss_metrics`` runs one
+    collective per group on every rank and divides by the count.
+    """
+    return dict(
+        Counter(
+            module.metric_group
+            for module in model.modules()
+            if isinstance(module, AuxLoss)
+        )
+    )
+
+
 def _zero_aux_losses(model_parts) -> None:
-    """Roll per-instance ``instance_acc`` values into the ``group_acc``
-    registers (once per metric group) and clear them.
+    """Move each instance's ``instance_acc`` into its ``step_acc`` and zero it.
 
     Optimizer step pre-hook; mirrors ``register_moe_load_balancing_hook``.
     """
-    AuxLoss.group_acc.clear()
     for part in model_parts:
         for module in part.modules():
             if isinstance(module, AuxLoss):
-                key = (module.reduce_mesh, module.metric_name)
-                if key not in AuxLoss.group_acc:
-                    AuxLoss.group_acc[key] = torch.zeros_like(module.instance_acc)
-                AuxLoss.group_acc[key] += module.instance_acc
+                module.step_acc = module.instance_acc.clone()
                 module._reset_accumulators()
 
 
 def collect_aux_loss_metrics(
     parallelism_context: ParallelismContext,
+    *,
+    model_parts: Sequence[nn.Module],
+    group_counts: dict[tuple[str, str], int],
 ) -> dict[str, torch.Tensor]:
-    """Reduce the current step's ``group_acc`` registers for logging.
+    """Reduce the last step's ``step_acc`` values of ``model_parts`` for logging.
 
-    Returns ``{metric_name}/mean`` per group as device scalars, ``{}`` if none
-    configured.  All ranks call this at log time.
+    ``group_counts`` comes from ``count_aux_loss_instances`` on the whole
+    model.  Returns ``{metric_name}/mean`` per group as device scalars, ``{}``
+    if none configured.  All ranks call this at log time.
 
     TODO(#4202): migrate aux-loss metric collection to the distributed tensor
     logging framework once it lands.
     """
-    if not AuxLoss._group_counts:
+    if not group_counts:
         return {}
 
     pp_mesh = parallelism_context.get_optional_mesh("pp")
 
-    def _group_acc_or_zero(key: tuple[str, str]) -> torch.Tensor:
-        group_acc_value = AuxLoss.group_acc.get(key)
-        if group_acc_value is not None:
-            return group_acc_value
+    local_totals: dict[tuple[str, str], torch.Tensor] = {}
+    for part in model_parts:
+        for module in part.modules():
+            if isinstance(module, AuxLoss) and module.step_acc is not None:
+                key = module.metric_group
+                if key in local_totals:
+                    local_totals[key] = local_totals[key] + module.step_acc
+                else:
+                    local_totals[key] = module.step_acc
+
+    metrics = {}
+    for key in sorted(group_counts):
+        mesh_name, tag = key
         # Ranks that own no instance of this group still join the collectives
         # below with a zero contribution.
-        return torch.zeros((), dtype=torch.float32, device=device_type)
-
-    group_accs = {key: _group_acc_or_zero(key) for key in AuxLoss._group_counts}
-    metrics = {}
-    for key, total in sorted(group_accs.items()):
-        mesh_name, tag = key
+        total = local_totals.get(key)
+        if total is None:
+            total = torch.zeros((), dtype=torch.float32, device=device_type)
         reduce_mesh = parallelism_context.get_optional_mesh(mesh_name)
         for mesh in (reduce_mesh, pp_mesh):
             if mesh is None:
@@ -288,10 +303,10 @@ def collect_aux_loss_metrics(
             # Sum: each coordinate contributes its own data, and every layer
             # lives on exactly one pipeline stage, so summing over the reduce
             # mesh and the stages counts every layer once.  Dividing by the
-            # build-time instance count below (identical on every rank) then
+            # whole-model instance count below (identical on every rank) then
             # gives the mean over all layers.
             total = all_reduce(total, reduceOp="sum", group=mesh)
-        metrics[f"{tag}/mean"] = total.double() / AuxLoss._group_counts[key]
+        metrics[f"{tag}/mean"] = total.double() / group_counts[key]
     return metrics
 
 
@@ -300,8 +315,8 @@ def register_aux_loss_zero_hook(
     model_parts: list[nn.Module],
     parallelism_context: ParallelismContext,
 ) -> None:
-    """Register the step pre-hook that rolls per-instance ``instance_acc``
-    into the ``group_acc`` registers and zeroes the instances.
+    """Register the step pre-hook that moves per-instance ``instance_acc``
+    into ``step_acc`` and zeroes the instances.
 
     Same pattern as ``register_moe_load_balancing_hook``
     (:func:`torchtitan.models.common.moe.moe.register_moe_load_balancing_hook`).

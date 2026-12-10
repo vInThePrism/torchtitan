@@ -52,6 +52,7 @@ from torchtitan.distributed.pipeline_parallel import (
 )
 from torchtitan.models.base import BaseModel
 from torchtitan.models.base.model import FlopsEstimator
+from torchtitan.models.common.aux_loss import count_aux_loss_instances
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.metrics import (
     build_device_memory_monitor,
@@ -298,6 +299,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
     ntokens_seen: int
     sdc_replayer: SDCReplayer | None
     model_param_count: int
+    aux_loss_group_counts: dict[tuple[str, str], int]
+    """Whole-model ``AuxLoss`` instance count per metric group; see
+    ``count_aux_loss_instances``."""
     flops_estimator: FlopsEstimator
     _forward_backward_num_flops: int
     """Logical FLOPs accumulated during preprocessing for the current invocation."""
@@ -434,6 +438,8 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             model = self.model_config.build()
         maybe_store_frozen_params_in_param_dtype_(model, self.precision)
         self.model_cls = type(model)
+        # Counted before pipeline splitting so every stage sees every group.
+        self.aux_loss_group_counts = count_aux_loss_instances(model)
         adapter_cls = type(model).state_dict_adapter_cls
         self.state_dict_adapter = (
             adapter_cls(self.model_config, hf_assets_path)

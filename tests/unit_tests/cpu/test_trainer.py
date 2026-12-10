@@ -29,7 +29,6 @@ from torchtitan.components.optim import GradientClipper, Optim
 from torchtitan.distributed.accelerator_graph import wrap_with_accelerator_graph
 from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
-from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.observability.kernel_spans import KernelSpanRecorder
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.observability.profiler import CuspyTraceProfiler, Profiler
@@ -945,21 +944,6 @@ def test_optim_step_waits_for_checkpoint() -> None:
     assert engine.num_completed_steps == 3
 
 
-@pytest.fixture
-def no_registered_aux_losses():
-    """Hide aux-loss metric groups registered by models built in earlier tests.
-
-    ``AuxLoss._group_counts`` is process-global and never shrinks, so groups from
-    an MoE model built elsewhere would make this mock-model step try to log
-    them.
-    """
-    saved_group_counts = dict(AuxLoss._group_counts)
-    AuxLoss._group_counts.clear()
-    yield
-    AuxLoss._group_counts.clear()
-    AuxLoss._group_counts.update(saved_group_counts)
-
-
 @pytest.mark.parametrize("failure_kind", ["none", "oom", "wrapped_oom"])
 def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
     """train() passes the failure that ended it, or None, to the memory snapshot.
@@ -1024,7 +1008,6 @@ def fake_dp_mesh():
         (torch.tensor([1, 1]), torch.tensor([1, 1])),
     ),
 )
-@pytest.mark.usefixtures("no_registered_aux_losses")
 def test_trainer_accumulates_reused_accelerator_graph_losses(
     loss_token_counts, routing_token_counts, fake_dp, request
 ):
@@ -1084,6 +1067,7 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
             loss=graph_loss,
             sdc_replayer=None,
             model_parts=[],
+            aux_loss_group_counts={},
             model_config=SimpleNamespace(mtp_layers=None),
             checkpointer=SimpleNamespace(maybe_wait_for_staging=MagicMock()),
             metrics_processor=metrics_processor,
@@ -1177,16 +1161,17 @@ class TestTrainStepLossMetricsUnderCP(DTensorTestBase):
                 )
             ),
             optim_step=MagicMock(return_value=torch.tensor(1.0)),
+            model_parts=[],
+            aux_loss_group_counts={},
             metrics_processor=metrics_processor,
             num_completed_steps=0,
             ntokens_seen=0,
         )
 
-        with patch("torchtitan.trainer.collect_aux_loss_metrics", return_value={}):
-            Trainer.train_step(
-                _training_loop(cast(TrainingEngine, engine)),
-                iter([_batch(loss_token_counts=torch.tensor(4))]),
-            )
+        Trainer.train_step(
+            _training_loop(cast(TrainingEngine, engine)),
+            iter([_batch(loss_token_counts=torch.tensor(4))]),
+        )
 
         _, global_avg_loss, global_max_loss, _ = metrics_processor.log_async.call_args[
             0

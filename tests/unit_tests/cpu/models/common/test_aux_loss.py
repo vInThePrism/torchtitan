@@ -15,6 +15,7 @@ DP ranks' streams, with and without the SPMD typechecker.
 
 import contextlib
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import spmd_types as spmd
@@ -39,6 +40,7 @@ from torchtitan.models.common.aux_loss import (
     _zero_aux_losses,
     AuxLoss,
     collect_aux_loss_metrics,
+    count_aux_loss_instances,
 )
 from torchtitan.models.common.config_utils import (
     make_moe_config,
@@ -56,12 +58,6 @@ from torchtitan.models.qwen3 import build_model_config as qwen3_build_model_conf
 _COEFF = 0.1
 _METRIC_KEY = ("dp", "microbatch_wise_load_balance_loss")
 _BATCH_METRIC_KEY = ("dp", "batch_wise_load_balance_loss")
-
-
-def _clear_aux_loss_registry():
-    """Reset the class-level metric registry for the current process."""
-    AuxLoss._group_counts.clear()
-    AuxLoss.group_acc.clear()
 
 
 def _reference_loss(
@@ -121,21 +117,10 @@ def _make_loss(
     return loss
 
 
-class _AuxLossTestCase(unittest.TestCase):
-    """Use a clean auxiliary-loss metric registry for every test."""
-
-    def setUp(self):
-        _clear_aux_loss_registry()
-
-    def tearDown(self):
-        _clear_aux_loss_registry()
-
-
-class TestMicrobatchWiseLoadBalanceLoss(_AuxLossTestCase):
+class TestMicrobatchWiseLoadBalanceLoss(unittest.TestCase):
     """Numerics vs the reference, metric accumulation, and torch_remat safety."""
 
     def setUp(self):
-        super().setUp()
         self.T, self.E, self.K = 15, 7, 2
         self.coeff, self.denominator = 0.125, 8
         torch.manual_seed(0)
@@ -161,7 +146,7 @@ class TestMicrobatchWiseLoadBalanceLoss(_AuxLossTestCase):
         _zero_aux_losses([loss])
         ref = _reference_loss(scores_TE, routing_map_TE, self.K).item()
         self.assertAlmostEqual(
-            AuxLoss.group_acc[_METRIC_KEY].item(),
+            loss.step_acc.item(),
             ref / self.denominator,
             places=4,
         )
@@ -177,7 +162,7 @@ class TestMicrobatchWiseLoadBalanceLoss(_AuxLossTestCase):
 
     def test_accumulates_forwards_then_clears(self):
         """Every forward adds its scaled value to the register, and the roll-up
-        into group_acc zeroes the instance accumulator."""
+        into step_acc zeroes the instance accumulator."""
         loss = _make_loss(self.coeff, self.denominator)
         ref_total = 0.0
         for _ in range(3):
@@ -193,7 +178,7 @@ class TestMicrobatchWiseLoadBalanceLoss(_AuxLossTestCase):
 
         _zero_aux_losses([loss])
         self.assertAlmostEqual(
-            AuxLoss.group_acc[_METRIC_KEY].item(),
+            loss.step_acc.item(),
             ref_total / self.denominator,
             places=3,
         )
@@ -233,7 +218,7 @@ class TestMicrobatchWiseLoadBalanceLoss(_AuxLossTestCase):
             padding_mask_T=padding_mask_T,
         )
         self.assertAlmostEqual(
-            AuxLoss.group_acc[_METRIC_KEY].item(),
+            loss.step_acc.item(),
             ref_metric.item() / self.denominator,
             places=4,
         )
@@ -263,13 +248,13 @@ class TestMicrobatchWiseLoadBalanceLoss(_AuxLossTestCase):
         _zero_aux_losses([loss])
         ref = _reference_loss(scores_TE, routing_map_TE, self.K).item()
         self.assertAlmostEqual(
-            AuxLoss.group_acc[_METRIC_KEY].item(),
+            loss.step_acc.item(),
             ref / self.denominator,
             places=5,
         )
 
 
-class TestBatchWiseLoadBalanceLoss(_AuxLossTestCase):
+class TestBatchWiseLoadBalanceLoss(unittest.TestCase):
     def test_rolling_value_and_gradient_match_reference(self):
         T, E, K = 8, 7, 2
         coeff = 0.125
@@ -331,7 +316,7 @@ class TestBatchWiseLoadBalanceLoss(_AuxLossTestCase):
                 (scores_TE.grad - ref_scores_TE.grad).abs().max().item(), 1e-10
             )
         self.assertAlmostEqual(
-            AuxLoss.group_acc[_BATCH_METRIC_KEY].item(),
+            loss.step_acc.item(),
             ref_raw.item() / denominator,
             places=4,
         )
@@ -427,7 +412,7 @@ class TestBatchWiseLoadBalanceLoss(_AuxLossTestCase):
                 torch.testing.assert_close(grad, ref_grad)
 
 
-class TestLoadBalanceLossConfig(_AuxLossTestCase):
+class TestLoadBalanceLossConfig(unittest.TestCase):
     def test_moe_models_default_to_batch_wise_loss(self):
         for model_config in (
             gpt_oss_build_model_config(
@@ -495,6 +480,52 @@ class TestLoadBalanceLossConfig(_AuxLossTestCase):
         self.assertIsNone(moe_cfg.router.aux_loss)
 
 
+class TestAuxLossMetricsPerModel(unittest.TestCase):
+    def test_models_do_not_share_metric_state(self):
+        """Building an MoE model must not leak its metric groups into a model
+        built after it in the same process (#6678): collecting for the dense
+        model used to allocate a zero for every leaked group on the
+        accelerator, which fails on a CPU-only run."""
+        parallelism = ParallelismConfig()
+        with torch.device("meta"):
+            moe_model = qwen3_build_model_config(
+                "debugmodel_moe", seq_len=16, parallelism=parallelism
+            ).build()
+            dense_model = qwen3_build_model_config(
+                "debugmodel", seq_len=16, parallelism=parallelism
+            ).build()
+        num_moe_losses = sum(
+            isinstance(module, AuxLoss) for module in moe_model.modules()
+        )
+        self.assertGreater(num_moe_losses, 0)
+        self.assertEqual(
+            count_aux_loss_instances(moe_model), {_BATCH_METRIC_KEY: num_moe_losses}
+        )
+        self.assertEqual(count_aux_loss_instances(dense_model), {})
+        no_mesh = SimpleNamespace(get_optional_mesh=lambda name: None)
+        self.assertEqual(
+            collect_aux_loss_metrics(
+                no_mesh, model_parts=[dense_model], group_counts={}
+            ),
+            {},
+        )
+
+        # Two live instances of the same group in different models: each
+        # model's metric reads only its own instance.
+        first, second = _make_loss(_COEFF, 1), _make_loss(_COEFF, 1)
+        first.instance_acc.fill_(2.0)
+        second.instance_acc.fill_(5.0)
+        _zero_aux_losses([first])
+        _zero_aux_losses([second])
+        for loss, expected in ((first, 2.0), (second, 5.0)):
+            metrics = collect_aux_loss_metrics(
+                no_mesh,
+                model_parts=[loss],
+                group_counts=count_aux_loss_instances(loss),
+            )
+            self.assertEqual(metrics[f"{_METRIC_KEY[1]}/mean"].item(), expected)
+
+
 class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
     """8-rank load-balance cases: dp2/cp2/tp2 on CPU float64 + gloo.
 
@@ -554,15 +585,16 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
         count, i.e. it reports the mean over layers.  Averaging the stages
         instead would under-report by the pipeline degree."""
         parallelism_context = self._build_dims(cp=2, tp=1, pp=2)
-        _clear_aux_loss_registry()
-        # This rank: 6 instances built, 3.0 accumulated, 2 DP coords in the
-        # batch mesh; summing the 2 stages gives 12.0, divided by 6 gives 2.0.
-        AuxLoss._group_counts[_METRIC_KEY] = 6
-        AuxLoss.group_acc[_METRIC_KEY] = torch.tensor(3.0, dtype=torch.float32)
+        # This rank: 6 instances in the whole model, 3.0 accumulated, 2 DP
+        # coords in the batch mesh; summing the 2 stages gives 12.0, divided
+        # by 6 gives 2.0.
+        loss = _make_loss(_COEFF, 1)
+        loss.step_acc = torch.tensor(3.0, dtype=torch.float32)
 
-        metrics = collect_aux_loss_metrics(parallelism_context)
+        metrics = collect_aux_loss_metrics(
+            parallelism_context, model_parts=[loss], group_counts={_METRIC_KEY: 6}
+        )
         self.assertAlmostEqual(metrics[f"{_METRIC_KEY[1]}/mean"].item(), 2.0, places=6)
-        _clear_aux_loss_registry()
 
     def _run_reduction_case(self, *, use_typecheck: bool):
         """Compare one distributed layout with the per-DP-rank reference."""
@@ -585,7 +617,6 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
         t_start = dp_start + shard * t_blk
 
         checker = typecheck(local=False) if use_typecheck else contextlib.nullcontext()
-        _clear_aux_loss_registry()
         denominator = torch.tensor(1.0, dtype=torch.float64)
         with set_current_spmd_mesh(dense_mesh), checker:
             torch.manual_seed(0)
@@ -645,11 +676,14 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
             ref_total += _reference_loss(
                 stream_scores, _routing_map(stream_ids_TK, E), K
             ).item()
-        metrics = collect_aux_loss_metrics(parallelism_context)
+        metrics = collect_aux_loss_metrics(
+            parallelism_context,
+            model_parts=[loss],
+            group_counts=count_aux_loss_instances(loss),
+        )
         self.assertAlmostEqual(
             metrics[f"{_METRIC_KEY[1]}/mean"].item(), ref_total, places=4
         )
-        _clear_aux_loss_registry()
 
     @with_comms
     def test_reduction_matches_reference(self):
@@ -734,7 +768,11 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
                 )
 
         _zero_aux_losses([loss])
-        metrics = collect_aux_loss_metrics(parallelism_context)
+        metrics = collect_aux_loss_metrics(
+            parallelism_context,
+            model_parts=[loss],
+            group_counts=count_aux_loss_instances(loss),
+        )
         ref_metric = (
             _reference_loss(
                 global_scores_TE,
@@ -747,7 +785,6 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
         self.assertAlmostEqual(
             metrics[f"{_BATCH_METRIC_KEY[1]}/mean"].item(), ref_metric, places=4
         )
-        _clear_aux_loss_registry()
 
 
 if __name__ == "__main__":
