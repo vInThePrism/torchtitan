@@ -437,7 +437,7 @@ class Trainer(Configurable):
                 **{
                     key: value.item()
                     for key, value in collect_aux_loss_metrics(
-                        engine.parallelism_context
+                        engine.parallelism_context, engine.model_parts
                     ).items()
                 },
                 **(
